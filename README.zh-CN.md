@@ -207,6 +207,12 @@ termius logout
 
 `files` 使用与 `exec` 相同的 SSH 凭据，通过 SFTP 工作。`get` 和 `put` 在 MCP 主机文件系统与远程主机之间复制。`read` 和 `write` 通过工具结果传输文件内容（最大 200000 字节）。`get` 和 `put` 允许最大 50 MiB。`list` 默认把 `path` 设为 SSH 登录目录。
 
+### 手动确认 SSH 主机指纹
+
+`exec` 和 `files` 在发送登录凭据前，通过 OpenSSH 的 `ssh-keygen` 查询 MCP 运行用户的 `~/.ssh/known_hosts`，校验本次握手收到的主机密钥。首次连接（`ssh_host_key_unknown`）或指纹变更（`ssh_host_key_changed`）时，工具会停止，并显示连接地址、本次收到的 SHA256 指纹和已有指纹。指纹变更可能意味着中间人攻击。
+
+请通过服务商控制台等独立渠道核对指纹。例如，Ed25519 主机密钥可以在服务器控制台用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` 核对。确认一致后，在运行 MCP 的机器上手动添加或替换 `~/.ssh/known_hosts` 中该地址对应的公钥，再重试工具调用。每行填写地址和已核验的公钥，例如 `[example.org]:2222 ssh-ed25519 <公钥的 Base64 部分>`。默认端口 22 的地址写作 `example.org`。标记为撤销的密钥即使另有信任记录也会被拒绝。
+
 ## 本地数据
 
 桌面机器通过 [`keyring`](https://pypi.org/project/keyring/) 把机密存进系统钥匙串：macOS 钥匙串、Windows 凭据管理器，或 Linux Secret Service（GNOME Keyring、KWallet）。条目的服务名为 `termius-mcp:<目录>`。
