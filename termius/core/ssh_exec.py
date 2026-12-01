@@ -6,6 +6,7 @@ from io import StringIO
 import paramiko
 
 from .exceptions import TermiusException
+from .ssh_host_keys import HostKeyError, VerifyHostKey
 
 MAX_OUTPUT = 200000
 
@@ -68,9 +69,10 @@ def connect_host(host, ssh_config, timeout=60):
     """
     username, password, pkey, port = _auth_from_config(host, ssh_config)
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     use_local_keys = not password and pkey is None
     try:
+        host_keys = VerifyHostKey(host.address, port)
+        client.set_missing_host_key_policy(host_keys)
         client.connect(
             hostname=host.address,
             port=port,
@@ -82,7 +84,11 @@ def connect_host(host, ssh_config, timeout=60):
             auth_timeout=timeout,
             allow_agent=use_local_keys,
             look_for_keys=use_local_keys,
+            transport_factory=host_keys.transport,
         )
+    except HostKeyError:
+        close_quiet(client)
+        raise
     except Exception as exc:
         close_quiet(client)
         raise SshExecError('SSH to {} failed: {}'.format(

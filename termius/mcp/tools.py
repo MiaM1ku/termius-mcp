@@ -11,6 +11,7 @@ from ..core.ssh_command import render_command
 from ..core.ssh_exec import SshExecError, run_host_command
 from ..core.ssh_files import ACTIONS as FILE_ACTIONS
 from ..core.ssh_files import SshFileError, run_file_action
+from ..core.ssh_host_keys import HostKeyError
 from ..core.ssh_merge import HostLookupError, find_host, get_merged_ssh_config
 from ..session import (
     login_email, login_google_complete, login_google_start, logout,
@@ -27,9 +28,10 @@ LOGGER = logging.getLogger(__name__)
 class ToolError(Exception):
     """User-facing tool failure."""
 
-    def __init__(self, message, code=None):
+    def __init__(self, message, code=None, details=None):
         super(ToolError, self).__init__(message)
         self.code = code
+        self.details = details
 
 
 def _input_schema(properties=None, required=None):
@@ -548,6 +550,7 @@ def handle_host(runtime, arguments):
     ssh_config['agent_forwarding'] = (
         AccountManager(runtime.config).get_settings().get('agent_forwarding')
     )
+    ssh_config['strict_host_key_check'] = True
     command = render_command(ssh_config, host.address)
     snippet = ssh_config.startup_snippet
     data = {
@@ -763,4 +766,7 @@ def call_tool(runtime, name, arguments):
     handler = HANDLERS.get(name)
     if handler is None:
         raise ToolError('Unknown tool: {}'.format(name), code='unknown_tool')
-    return handler(runtime, arguments or {})
+    try:
+        return handler(runtime, arguments or {})
+    except HostKeyError as exc:
+        raise ToolError(str(exc), code=exc.code, details=exc.details) from exc
