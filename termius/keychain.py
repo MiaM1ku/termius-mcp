@@ -53,6 +53,7 @@ SECRETS_KEY_ENV = 'TERMIUS_SECRETS_KEY'
 FILE_FORMAT = 'termius-secrets/1'
 KDF_MACHINE = 'machine'
 KDF_ENV = 'env'
+KDF_TOUCH_ID = 'touch-id'
 STORE_SECTION = 'Secrets'
 STORE_OPTION = 'backend'
 BACKEND_FILE = 'file'
@@ -142,10 +143,12 @@ def _write_kdf():
     return KDF_MACHINE
 
 
-def _key_for(kdf, salt):
+def _key_for(kdf, salt, touch_id_key=None):
     """Return the Fernet key for an envelope ``kdf`` value."""
     if kdf == KDF_MACHINE:
         return _derive_key(salt, _machine_material(), b'termius-mcp secrets')
+    if kdf == KDF_TOUCH_ID and touch_id_key:
+        return _derive_key(salt, touch_id_key, b'termius-mcp Touch ID')
     if kdf == KDF_ENV:
         passphrase = _secrets_passphrase()
         if not passphrase:
@@ -235,11 +238,12 @@ class FileSecretStore(SecretStore):
     process cannot flush a stale cache over another process's keys.
     """
 
-    def __init__(self, directory_path):
+    def __init__(self, directory_path, *, touch_id_key=None):
         self.path = os.path.join(str(directory_path), SECRETS_FILENAME)
+        self._touch_id_key = touch_id_key
         self._values = None
         self._stat = None
-        if not _machine_id() and not _secrets_passphrase():
+        if not touch_id_key and not _machine_id() and not _secrets_passphrase():
             logger.warning(
                 'No machine id on this host and %s is unset; %s is only '
                 'as private as the directory that holds it. Set %s.',
@@ -258,7 +262,8 @@ class FileSecretStore(SecretStore):
                 '{} is not a termius secrets file.'.format(self.path),
                 quarantine=True,
             )
-        known_kdf = marked_kdf in (KDF_MACHINE, KDF_ENV)
+        known_kdf = (marked_kdf == KDF_TOUCH_ID if self._touch_id_key
+                     else marked_kdf in (KDF_MACHINE, KDF_ENV))
         if marked_format != FILE_FORMAT or not known_kdf:
             raise SecretStoreError(
                 '{} was written by another version of termius-mcp.'.format(
@@ -270,7 +275,7 @@ class FileSecretStore(SecretStore):
 
     def _decrypt_payload(self, marked_kdf, salt, token):
         try:
-            payload = Fernet(_key_for(marked_kdf, salt)).decrypt(token)
+            payload = Fernet(_key_for(marked_kdf, salt, self._touch_id_key)).decrypt(token)
         except SecretStoreError:
             raise SecretStoreError(
                 'Cannot decrypt {}. It was sealed with {}, and that '
@@ -281,6 +286,8 @@ class FileSecretStore(SecretStore):
                 quarantine=False,
             )
         except InvalidToken:
+            if self._touch_id_key:
+                raise SecretStoreError('Touch ID could not unlock the encrypted credentials.')
             self._raise_bad_key(marked_kdf)
         return payload
 
@@ -391,7 +398,7 @@ class FileSecretStore(SecretStore):
         try:
             values, marked_kdf = self._decode(raw)
         except SecretStoreError as exc:
-            if not exc.quarantine:
+            if self._touch_id_key or not exc.quarantine:
                 self._values = None
                 self._stat = None
                 raise
@@ -399,7 +406,7 @@ class FileSecretStore(SecretStore):
             self._remember({})
             return self._values
         self._remember(values)
-        if marked_kdf != _write_kdf():
+        if not self._touch_id_key and marked_kdf != _write_kdf():
             self._flush()
         return self._values
 
@@ -408,12 +415,12 @@ class FileSecretStore(SecretStore):
         if not os.path.isdir(directory):
             os.makedirs(directory)
         salt = os.urandom(16)
-        kdf = _write_kdf()
+        kdf = KDF_TOUCH_ID if self._touch_id_key else _write_kdf()
         envelope = {
             'format': FILE_FORMAT,
             'kdf': kdf,
             'salt': base64.b64encode(salt).decode('ascii'),
-            'data': Fernet(_key_for(kdf, salt)).encrypt(
+            'data': Fernet(_key_for(kdf, salt, self._touch_id_key)).encrypt(
                 json.dumps(self._values).encode('utf-8')
             ).decode('ascii'),
         }
@@ -492,7 +499,7 @@ def read_store_backend(directory_path):
     if not parser.has_option(STORE_SECTION, STORE_OPTION):
         return None
     value = parser.get(STORE_SECTION, STORE_OPTION).strip().lower()
-    if value in (BACKEND_FILE, BACKEND_KEYRING):
+    if value in (BACKEND_FILE, BACKEND_KEYRING, KDF_TOUCH_ID):
         return value
     return None
 
@@ -638,8 +645,16 @@ def _keyring_read_ok(store):
     return True
 
 
+def touch_id_enabled(directory_path):
+    return (os.path.isdir(os.path.join(str(directory_path), KDF_TOUCH_ID))
+            or read_store_backend(directory_path) == KDF_TOUCH_ID)
+
+
 def create_secret_store(directory_path):
     """Return the secret store this machine can actually use."""
+    if touch_id_enabled(directory_path):
+        from .touch_id import open_store
+        return open_store(directory_path)
     forced = keyring_setting()
     if use_keyring(directory_path):
         try:

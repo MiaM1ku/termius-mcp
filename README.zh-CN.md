@@ -224,6 +224,12 @@ termius logout
 
 ## 本地数据
 
+### 在 macOS 上用 Touch ID 解锁
+
+在已录入指纹的 Mac 上，通过 Homebrew 安装 `age` 和 `age-plugin-se`，然后运行一次 `termius enable-touch-id`。迁移时先按指纹验证 Secure Enclave 密钥，再允许 macOS 读取原有凭据。当前登录和原钥匙串条目都会保留。
+
+重连已有的 MCP 会话后，握手和列出工具不需要解锁。第一次调用工具时按一次指纹，凭据密钥保存在当前 MCP 进程的内存中，直到进程退出。不同 MCP 进程分别解锁。密文和绑定此 Mac 的身份文件位于 `~/.termius/touch-id/`。更改已录入的指纹可能会使该身份文件失效。
+
 桌面机器通过 [`keyring`](https://pypi.org/project/keyring/) 把机密存进系统钥匙串：macOS 钥匙串、Windows 凭据管理器，或 Linux Secret Service（GNOME Keyring、KWallet）。条目的服务名为 `termius-mcp:<目录>`。
 
 没有可用钥匙串的机器（服务器、容器、没有桌面会话的 Linux）把同样的名字存进 `~/.termius/secrets`：一个 Fernet 令牌，权限 `0600`。第一次启动把选择写进 `config` 的 `[Secrets] backend`。之后的启动沿用这个选择，所以同一台机器上的桌面会话和 SSH 会话用同一个存储。`TERMIUS_KEYRING` 可以改掉已保存的选择，并把新选择写回去。

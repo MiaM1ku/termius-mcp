@@ -278,6 +278,20 @@ is rejected even if another entry also trusts it.
 
 ## Local data
 
+### Touch ID on macOS
+
+On a Mac with Touch ID enrolled, install `age` and `age-plugin-se` with
+Homebrew and run `termius enable-touch-id` once. Enrollment verifies the
+Secure Enclave key with Touch ID, then asks macOS for access to the existing
+credentials. It preserves the current login and the original Keychain items.
+
+Restart existing MCP connections. Handshake and tool discovery need no
+authentication. The first tool call unlocks that MCP process with Touch ID.
+Its credentials key stays in memory until the process exits. A separate MCP
+connection has its own unlock. The encrypted credentials and the
+device-bound identity are stored in `~/.termius/touch-id/`. Changing the set
+of enrolled fingerprints can invalidate that identity.
+
 A desktop machine keeps secrets in the OS keychain through
 [`keyring`](https://pypi.org/project/keyring/): the macOS Keychain, the
 Windows Credential Manager, or the Linux Secret Service (GNOME Keyring,

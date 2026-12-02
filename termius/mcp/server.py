@@ -2,13 +2,16 @@
 """Stdio MCP server for Termius Cloud."""
 from __future__ import unicode_literals
 
+from concurrent.futures import Future
 import json
 import logging
+import os
 import sys
 import threading
 
 from .. import __version__
 from ..core.ssh_control import CancelToken
+from ..keychain import touch_id_enabled
 from ..runtime import Runtime
 from .protocol import ProtocolError, read_message, write_message
 from .tools import TOOLS, ToolError, call_tool
@@ -142,6 +145,7 @@ class StdioServer(object):
 
     def __init__(self, runtime, stdin, stdout):
         self.runtime = runtime
+        self._unlock = None
         self.stdin = stdin
         self.stdout = stdout
         self._write_lock = threading.Lock()
@@ -211,9 +215,35 @@ class StdioServer(object):
             self._threads.append(thread)
         thread.start()
 
+    def _tool_runtime(self):
+        """Share the first biometric prompt across concurrent tool calls."""
+        if self.runtime is not None:
+            return self.runtime
+        with self._calls_lock:
+            pending = self._unlock
+            start_unlock = pending is None
+            if start_unlock:
+                self._unlock = pending = Future()
+        if start_unlock:
+            try:
+                pending.set_result(Runtime())
+            except BaseException as exc:
+                with self._calls_lock:
+                    pending.set_exception(exc)
+                    self._unlock = None
+        try:
+            return pending.result()
+        except Exception as exc:
+            raise ToolError(str(exc), code='unlock_failed') from exc
+
     def _run_call(self, key, token, message):
         try:
-            response = handle_rpc(self.runtime, message, cancel=token)
+            runtime = self._tool_runtime()
+            if token.cancelled:
+                return
+            response = handle_rpc(runtime, message, cancel=token)
+        except ToolError as exc:
+            response = _rpc_result(message.get('id'), _error_result(str(exc), exc.code))
         except BaseException as exc:  # pylint: disable=broad-except
             LOGGER.exception('Request %s failed', key)
             response = _rpc_result(
@@ -237,7 +267,8 @@ class StdioServer(object):
 
 def run_stdio(runtime=None, stdin=None, stdout=None):
     """Serve MCP over stdin/stdout until EOF."""
-    runtime = runtime or Runtime()
+    if runtime is None and not touch_id_enabled(os.path.expanduser('~/.termius')):
+        runtime = Runtime()
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
     StdioServer(runtime, stdin, stdout).serve()
