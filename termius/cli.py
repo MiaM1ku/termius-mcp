@@ -86,6 +86,7 @@ def build_parser():
         'status',
         help='Show login state without syncing',
     )
+    sub.add_parser('enable-touch-id', help='Migrate this Mac to Touch ID session unlock')
     return parser
 
 
@@ -99,6 +100,11 @@ def run(argv, runtime=None, prompt=None, secret=None, stdout=None,
     if not args.command:
         parser.print_help(stderr)
         return 2
+    if args.command == 'enable-touch-id':
+        from .touch_id import enable_touch_id
+        enable_touch_id(runtime.directory_path if runtime else os.path.expanduser('~/.termius'))
+        _write_line(stdout, 'Touch ID enabled. Each MCP session unlocks on its first tool call.')
+        return 0
     context = CliContext(
         runtime=runtime or Runtime(),
         prompt=prompt or _stdin_prompt,
