@@ -47,9 +47,8 @@ def _ok(data, summary):
     }
 
 
-def _error_result(message, code=None, details=None):
-    payload = dict(details or {})
-    payload['error'] = message
+def _error_result(message, code=None):
+    payload = {'error': message}
     if code:
         payload['code'] = code
     return {
@@ -105,7 +104,7 @@ def handle_rpc(runtime, message, cancel=None):
             data, summary = call_tool(runtime, name, arguments, cancel=cancel)
             return _rpc_result(message_id, _ok(data, summary))
         except ToolError as exc:
-            return _rpc_result(message_id, _error_result(str(exc), exc.code, exc.details))
+            return _rpc_result(message_id, _error_result(str(exc), exc.code))
         except Exception as exc:
             LOGGER.exception('Tool %s failed', name)
             return _rpc_result(

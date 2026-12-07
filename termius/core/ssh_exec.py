@@ -11,7 +11,6 @@ from .exceptions import TermiusException
 from .ssh_control import (
     Deadline, SshCancelled, check_cancel, close_quiet,
 )
-from .ssh_host_keys import HostKeyError, VerifyHostKey
 
 MAX_OUTPUT = 200000
 # Keep at most this many bytes per stream. UTF-8 needs up to 4 bytes per
@@ -97,11 +96,10 @@ def connect_host(target, timeout=60, cancel=None):
     """
     check_cancel(cancel)
     client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     use_local_keys = not target.password and target.pkey is None
     key = cancel.register(client) if cancel is not None else None
     try:
-        host_keys = VerifyHostKey(target.address, target.port)
-        client.set_missing_host_key_policy(host_keys)
         client.connect(
             hostname=target.address,
             port=target.port,
@@ -113,10 +111,9 @@ def connect_host(target, timeout=60, cancel=None):
             auth_timeout=timeout,
             allow_agent=use_local_keys,
             look_for_keys=use_local_keys,
-            transport_factory=host_keys.transport,
         )
         check_cancel(cancel)
-    except (HostKeyError, SshCancelled):
+    except SshCancelled:
         close_quiet(client)
         raise
     except Exception as exc:

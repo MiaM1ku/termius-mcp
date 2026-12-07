@@ -5,7 +5,6 @@ RUN apt-get update \
         libffi-dev \
         libssl-dev \
         git \
-        openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 ADD . /termius

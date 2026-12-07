@@ -259,23 +259,6 @@ between the MCP host filesystem and the remote host. `read` and `write` move
 file content through the tool result (max 200000 bytes). `get` and `put` allow
 up to 50 MiB. `list` defaults `path` to the SSH login directory.
 
-### Confirm an SSH server's identity
-
-`exec` and `files` verify the negotiated server key against the MCP user's
-`~/.ssh/known_hosts` before sending login credentials. The MCP host needs
-OpenSSH's `ssh-keygen`. On first use (`ssh_host_key_unknown`) or a changed
-fingerprint (`ssh_host_key_changed`), the tool stops and reports the endpoint,
-presented SHA256 fingerprint and any recorded fingerprints. A change can
-indicate a man-in-the-middle attack.
-
-Verify the fingerprint independently, for example in your provider's console
-with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` for an Ed25519
-key. After it matches, manually add or replace the affected key in
-`~/.ssh/known_hosts` on the MCP machine. Each line contains the endpoint and
-the verified public key, e.g. `[example.org]:2222 ssh-ed25519 <base64-key>`
-(use `example.org` for port 22). Retry the original tool call. A revoked key
-is rejected even if another entry also trusts it.
-
 ## Local data
 
 ### Touch ID on macOS
