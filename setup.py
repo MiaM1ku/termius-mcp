@@ -36,7 +36,7 @@ def get_long_description():
 setup(
     name='termius-mcp',
     version=_version(),
-    license='BSD',
+    license='AGPL-3.0-or-later',
     author='MiaM1ku',
     author_email='61079068+MiaM1ku@users.noreply.github.com',
     url='https://github.com/MiaM1ku/termius-mcp',
@@ -56,7 +56,7 @@ setup(
     classifiers=[
         'Development Status :: 4 - Beta',
         'Intended Audience :: Developers',
-        'License :: OSI Approved :: BSD License',
+        'License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)',
         'Operating System :: Unix',
         'Programming Language :: Python :: 3',
         'Programming Language :: Python :: 3.9',
