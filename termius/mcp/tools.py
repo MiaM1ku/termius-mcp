@@ -6,20 +6,29 @@ import logging
 
 from ..account.managers import AccountManager
 from ..core.exceptions import ApiError, NotSignedIn
-from ..core.models.terminal import Group, Host, Identity, Snippet, SshKey
+from ..core.models.terminal import (
+    Group, Host, Identity, KnownHost, PFRule, Snippet, SshKey, Tag,
+)
 from ..core.ssh_command import render_command
 from ..core.ssh_control import SshCancelled
 from ..core.ssh_exec import SshExecError, run_host_command, ssh_target
 from ..core.ssh_files import ACTIONS as FILE_ACTIONS
 from ..core.ssh_files import SshFileError, run_file_action
+from ..core.ssh_host_keys import HostKeyError, TermiusHostKeyPolicy
 from ..core.ssh_merge import HostLookupError, find_host, get_merged_ssh_config
 from ..session import (
     login_email, login_google_complete, login_google_start, logout,
 )
 from ..sync import (
-    ensure_fresh, inventory_counts, last_synced_raw, pull, status_payload,
+    ensure_fresh, inventory_counts, last_synced_raw, pull, push,
+    status_payload,
 )
 from ..vault import VaultPasswordRequired, remember
+from ..vault_ops import host_tags, trust_known_host
+from .tools_crud import (
+    CRUD_TOOLS, group_row, host_detail_dict, identity_row, known_host_row,
+    make_crud_handlers, pf_rule_row, ssh_key_row,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -28,9 +37,10 @@ LOGGER = logging.getLogger(__name__)
 class ToolError(Exception):
     """User-facing tool failure."""
 
-    def __init__(self, message, code=None):
+    def __init__(self, message, code=None, details=None):
         super(ToolError, self).__init__(message)
         self.code = code
+        self.details = details
 
 
 def _input_schema(properties=None, required=None):
@@ -178,14 +188,20 @@ TOOLS = [
         'sync',
         'Sync Termius Vault',
         (
-            'Force a pull from Termius Cloud now. hosts and host pull '
-            'when their cache is older than 600 seconds. Use sync for '
-            'exec, files, and inventory, or to pass and remember the '
-            'vault password. Password comes '
-            'from the password argument, TERMIUS_VAULT_PASSWORD, or the '
-            'secret store. Returns the new last_synced and the counts.'
+            'Force a pull, push, or bidirectional sync with Termius Cloud '
+            'now. hosts and host pull when their cache is older than 600 '
+            'seconds. Use sync for exec, files, and inventory, to push '
+            'pending local changes, or to pass and remember the vault '
+            'password. Password comes from the password argument, '
+            'TERMIUS_VAULT_PASSWORD, or the secret store. Returns the new '
+            'last_synced and the counts.'
         ),
         _input_schema({
+            'direction': {
+                'type': 'string',
+                'enum': ['pull', 'push', 'both'],
+                'description': 'Sync direction: pull (default), push, or both',
+            },
             'password': {
                 'type': 'string',
                 'description': 'Vault password if it is not remembered',
@@ -204,20 +220,29 @@ TOOLS = [
         'hosts',
         'List Hosts',
         (
-            'List Termius hosts (id, label, address, group, username). '
+            'List Termius hosts (id, label, address, group, username, tags). '
             'Pulls Termius Cloud when the local cache is older than 600 '
             'seconds. If that pull fails, returns the local cache and sets '
-            'stale to true. Filter with query '
-            'against label, address, group, or username. Use host for full '
-            'SSH settings. Use exec to run a command. Use files for SFTP.'
+            'stale to true. Filter with query (against label, address, '
+            'group, username, or tags), group, or tag. Use host for full '
+            'SSH settings. Use host_create/host_update/host_delete to manage '
+            'hosts. Use exec to run a command. Use files for SFTP.'
         ),
         _input_schema({
             'query': {
                 'type': 'string',
                 'description': (
                     'Optional case-insensitive substring on label, '
-                    'address, group, or username'
+                    'address, group, username, or tags'
                 ),
+            },
+            'group': {
+                'type': 'string',
+                'description': 'Optional exact group label filter',
+            },
+            'tag': {
+                'type': 'string',
+                'description': 'Optional exact tag label filter',
             },
         }),
         _READ,
@@ -226,11 +251,11 @@ TOOLS = [
         'host',
         'Host Details',
         (
-            'One host plus merged SSH settings and a generated ssh(1) '
-            'command. Pulls Termius Cloud when the local cache is older '
-            'than 600 seconds. If that pull fails, returns the local cache '
-            'and sets stale to true. name is id or '
-            'label. Does not return passwords or private keys.'
+            'One host plus merged SSH settings, tags, Termius cloud trusted '
+            'host fingerprints, and a generated ssh(1) command. Pulls Termius '
+            'Cloud when the local cache is older than 600 seconds. If that '
+            'pull fails, returns the local cache and sets stale to true. '
+            'name is id or label. Does not return passwords or private keys.'
         ),
         _input_schema({
             'name': {
@@ -250,11 +275,12 @@ TOOLS = [
             '(connect plus run, default 60). On timeout the connection is '
             'closed and the result has timed_out true, exit_code null, and '
             'the output so far; the remote process may keep running. Uses '
-            'the '
-            'username, password, or key from the vault. Auto-pulls a stale '
-            'vault first (TERMIUS_SYNC_TTL). Returns stdout, stderr, and '
-            'exit_code. Never echo '
-            'secrets from the output unless the user asked for that command.'
+            'the username, password, or key from the vault. Optional '
+            'verify_host_key (strict|tofu|off) verifies against Termius '
+            'Cloud knownhost_set (default follows host strict_host_key_check). '
+            'Auto-pulls a stale vault first (TERMIUS_SYNC_TTL). Returns '
+            'stdout, stderr, and exit_code. Never echo secrets from the '
+            'output unless the user asked for that command.'
         ),
         _input_schema({
             'name': {
@@ -269,6 +295,16 @@ TOOLS = [
                 'type': 'integer',
                 'description': (
                     'Total seconds for connect plus run (default 60)'
+                ),
+            },
+            'verify_host_key': {
+                'type': 'string',
+                'enum': ['strict', 'tofu', 'off'],
+                'description': (
+                    'Host key verification against Termius knownhost_set: '
+                    'strict (must already be trusted), tofu (trust on first '
+                    'use and sync to Termius Cloud, reject changes), off '
+                    '(skip). Default follows host strict_host_key_check.'
                 ),
             },
         }, ['name', 'command']),
@@ -293,7 +329,8 @@ TOOLS = [
             'rm deletes a file or empty dir (recursive=true deletes a '
             'tree); rename moves a remote path (needs dest). timeout caps '
             'connect plus transfer (default 60); raise it for big get or '
-            'put. Prefer this '
+            'put. Optional verify_host_key (strict|tofu|off) verifies '
+            'against Termius Cloud knownhost_set. Prefer this '
             'over exec for copy and edit. Never echo secrets from file '
             'content unless the user asked.'
         ),
@@ -345,6 +382,14 @@ TOOLS = [
                     'Total seconds for connect plus transfer (default 60)'
                 ),
             },
+            'verify_host_key': {
+                'type': 'string',
+                'enum': ['strict', 'tofu', 'off'],
+                'description': (
+                    'Host key verification against Termius knownhost_set '
+                    '(strict|tofu|off). Default follows host setting.'
+                ),
+            },
         }, ['name', 'action']),
         _DESTRUCTIVE,
     ),
@@ -352,20 +397,31 @@ TOOLS = [
         'inventory',
         'List Inventory',
         (
-            'List groups, identities, SSH keys, or snippets. Auto-pulls a '
-            'stale vault first (TERMIUS_SYNC_TTL). Identities and keys omit '
-            'secret material. Snippets include the script text.'
+            'List groups, identities, SSH keys, snippets, known_hosts, tags, '
+            'or pf_rules. Auto-pulls a stale vault first (TERMIUS_SYNC_TTL). '
+            'Identities and keys omit secret material. Snippets include the '
+            'script text.'
         ),
         _input_schema({
             'kind': {
                 'type': 'string',
-                'enum': ['groups', 'identities', 'keys', 'snippets'],
+                'enum': [
+                    'groups', 'identities', 'keys', 'snippets',
+                    'known_hosts', 'tags', 'pf_rules',
+                ],
                 'description': 'Which inventory set to list',
+            },
+            'include_inline': {
+                'type': 'boolean',
+                'description': (
+                    'When kind=identities, also include inline host/group '
+                    'identities (default false)'
+                ),
             },
         }, ['kind']),
         _READ,
     ),
-]
+] + CRUD_TOOLS
 
 
 # hosts and host use a short TTL so two calls close together share one pull.
@@ -427,6 +483,7 @@ def _host_row(runtime, host):
         'group': getattr(host.group, 'label', None),
         'username': identity.username if identity else None,
         'has_password': bool(identity and identity.password),
+        'tags': host_tags(runtime.storage, host.id),
     }
 
 
@@ -434,12 +491,12 @@ def _matches_query(row, query):
     if not query:
         return True
     needle = query.lower()
-    haystacks = (
+    haystacks = [
         str(row.get('label') or ''),
         str(row.get('address') or ''),
         str(row.get('group') or ''),
         str(row.get('username') or ''),
-    )
+    ] + [str(t) for t in (row.get('tags') or ())]
     return any(needle in item.lower() for item in haystacks)
 
 
@@ -502,6 +559,11 @@ def handle_logout(runtime, arguments):
 
 def handle_sync(runtime, arguments):
     from ..vault import resolve
+    direction = (arguments.get('direction') or 'pull').strip().lower()
+    if direction not in ('pull', 'push', 'both'):
+        raise ToolError(
+            'direction must be pull, push, or both', code='invalid_argument'
+        )
     password = arguments.get('password') or resolve(runtime)
     if not password:
         raise ToolError(
@@ -511,30 +573,46 @@ def handle_sync(runtime, arguments):
         )
     remember_password = _bool_arg(arguments, 'remember', True)
     try:
-        data = pull(runtime, password)
+        if direction == 'pull':
+            data = pull(runtime, password)
+        elif direction == 'push':
+            data = push(runtime, password)
+        else:
+            push(runtime, password)
+            data = pull(runtime, password)
     except NotSignedIn as exc:
         raise ToolError(str(exc), code='not_signed_in')
     except Exception as exc:
         raise ToolError(
-            'Cloud pull failed: {}'.format(exc), code='sync_failed'
+            'Cloud {} failed: {}'.format(direction, exc), code='sync_failed'
         )
+    data['direction'] = direction
     if remember_password and arguments.get('password'):
         remember(runtime, arguments.get('password'))
         data['vault_remembered'] = True
     else:
         data['vault_remembered'] = remember_password and bool(resolve(runtime))
     data['counts'] = inventory_counts(runtime)
-    return data, 'Pulled inventory. last_synced={}.'.format(
-        data.get('last_synced') or last_synced_raw(runtime.config)
+    verb = {
+        'pull': 'Pulled', 'push': 'Pushed', 'both': 'Synced',
+    }[direction]
+    return data, '{} inventory. last_synced={}.'.format(
+        verb, data.get('last_synced') or last_synced_raw(runtime.config)
     )
 
 
 def handle_hosts(runtime, arguments):
     sync = _auto_sync(runtime, ttl=HOST_PULL_TTL, allow_stale=True)
     query = arguments.get('query') or ''
+    group_filter = (arguments.get('group') or '').strip()
+    tag_filter = (arguments.get('tag') or '').strip()
     rows = []
     for host in runtime.storage.get_all(Host):
         row = _host_row(runtime, host)
+        if group_filter and (row.get('group') or '') != group_filter:
+            continue
+        if tag_filter and tag_filter not in (row.get('tags') or ()):
+            continue
         if _matches_query(row, query):
             rows.append(row)
     data = _apply_sync_state({'hosts': rows, 'count': len(rows)}, sync)
@@ -553,31 +631,7 @@ def handle_host(runtime, arguments):
         host = find_host(runtime.storage, arguments.get('name'))
     except HostLookupError as exc:
         raise ToolError(str(exc), code='host_not_found')
-    ssh_config = get_merged_ssh_config(host)
-    identity = ssh_config.identity
-    ssh_key = ssh_config.get_ssh_key()
-    ssh_config['agent_forwarding'] = (
-        AccountManager(runtime.config).get_settings().get('agent_forwarding')
-    )
-    command = render_command(ssh_config, host.address)
-    snippet = ssh_config.startup_snippet
-    data = {
-        'id': host.id,
-        'label': host.label,
-        'address': host.address,
-        'group': getattr(host.group, 'label', None),
-        'port': ssh_config.port,
-        'username': identity.username if identity else None,
-        'has_password': bool(identity and identity.password),
-        'ssh_key': ssh_key.label if ssh_key else None,
-        'strict_host_key_check': ssh_config.strict_host_key_check,
-        'use_ssh_key': ssh_config.use_ssh_key,
-        'timeout': ssh_config.timeout,
-        'keep_alive_packages': ssh_config.keep_alive_packages,
-        'agent_forwarding': ssh_config.agent_forwarding,
-        'startup_snippet': snippet.label if snippet else None,
-        'ssh_command': command,
-    }
+    data = host_detail_dict(runtime, host)
     _apply_sync_state(data, sync)
     summary = '{} ({})'.format(host.label or host.address, host.address)
     if data.get('stale'):
@@ -587,17 +641,68 @@ def handle_host(runtime, arguments):
     return data, summary
 
 
-def _ssh_target_for(runtime, name):
-    """Sync, find the host, and resolve its credentials.
+def _host_key_mode(arguments, ssh_config):
+    raw = arguments.get('verify_host_key')
+    if raw is not None and str(raw).strip() != '':
+        mode = str(raw).strip().lower()
+        if mode not in ('strict', 'tofu', 'off'):
+            raise ToolError(
+                'verify_host_key must be strict, tofu, or off',
+                code='invalid_argument',
+            )
+        return mode
+    if ssh_config and ssh_config.strict_host_key_check is True:
+        return 'strict'
+    return 'off'
+
+
+def _ssh_target_and_policy(runtime, name, arguments):
+    """Sync, find the host, resolve credentials and host key policy.
 
     The caller must hold ``runtime.lock``.
     """
     _auto_sync(runtime)
     host = _lookup_host(runtime, name)
+    ssh_config = get_merged_ssh_config(host)
+    mode = _host_key_mode(arguments, ssh_config)
     try:
-        return ssh_target(host, get_merged_ssh_config(host))
+        target = ssh_target(host, ssh_config)
     except SshExecError as exc:
         raise ToolError(str(exc), code='ssh_failed')
+    policy = None
+    if mode in ('strict', 'tofu'):
+        policy = TermiusHostKeyPolicy(
+            target.address, target.port,
+            known_hosts=list(runtime.storage.get_all(KnownHost)),
+            mode=mode,
+        )
+    vault_meta = (
+        bool(host.remote_instance and host.remote_instance.is_shared),
+        host.remote_instance.encrypted_with if host.remote_instance else None,
+    )
+    return target, policy, vault_meta
+
+
+def _persist_tofu_key(runtime, policy, vault_meta):
+    """If TOFU discovered a new host key, sync it to Termius Cloud."""
+    if policy is None or not policy.discovered_key:
+        return None
+    discovered = policy.discovered_key
+    is_shared, encrypted_with = vault_meta
+    try:
+        with runtime.lock:
+            trust_known_host(
+                runtime,
+                hostnames=discovered['endpoint'],
+                key=discovered['key'],
+                replace=False,
+                is_shared=is_shared,
+                encrypted_with=encrypted_with,
+            )
+        return discovered
+    except Exception as exc:  # pylint: disable=broad-except
+        LOGGER.warning('Could not sync TOFU host key to cloud: %s', exc)
+        return None
 
 
 def _cancelled_error():
@@ -610,17 +715,30 @@ def handle_exec(runtime, arguments, cancel=None):
         raise ToolError('command is required', code='invalid_argument')
     timeout = _int_timeout(arguments.get('timeout'))
     with runtime.lock:
-        target = _ssh_target_for(runtime, arguments.get('name'))
+        target, policy, vault_meta = _ssh_target_and_policy(
+            runtime, arguments.get('name'), arguments
+        )
     # The SSH work runs without the lock, so status and other tools stay
     # responsive while a long command runs.
     try:
-        result = run_host_command(
-            target, command, timeout=timeout, cancel=cancel,
-        )
+        if policy is not None:
+            result = run_host_command(
+                target, command, timeout=timeout, cancel=cancel,
+                host_key_policy=policy,
+            )
+        else:
+            result = run_host_command(
+                target, command, timeout=timeout, cancel=cancel,
+            )
     except SshCancelled:
         raise _cancelled_error()
+    except HostKeyError as exc:
+        raise ToolError(str(exc), code=exc.code, details=exc.details)
     except SshExecError as exc:
         raise ToolError(str(exc), code='ssh_failed')
+    trusted = _persist_tofu_key(runtime, policy, vault_meta)
+    if trusted:
+        result['host_key_trusted'] = trusted
     if result.get('timed_out'):
         result['ok'] = False
         summary = (
@@ -685,14 +803,24 @@ def _files_extra(arguments):
     }
 
 
-def _invoke_files(target, action, path, timeout, arguments, cancel=None):
+def _invoke_files(target, action, path, timeout, arguments, cancel=None,
+                  host_key_policy=None):
     try:
-        result = run_file_action(
-            target, action, path,
-            timeout=timeout, extra=_files_extra(arguments), cancel=cancel,
-        )
+        if host_key_policy is not None:
+            result = run_file_action(
+                target, action, path,
+                timeout=timeout, extra=_files_extra(arguments), cancel=cancel,
+                host_key_policy=host_key_policy,
+            )
+        else:
+            result = run_file_action(
+                target, action, path,
+                timeout=timeout, extra=_files_extra(arguments), cancel=cancel,
+            )
     except SshCancelled:
         raise _cancelled_error()
+    except HostKeyError as exc:
+        raise ToolError(str(exc), code=exc.code, details=exc.details)
     except SshFileError as exc:
         raise ToolError(str(exc), code='file_failed')
     except SshExecError as exc:
@@ -731,8 +859,16 @@ def _files_summary(result):
 def handle_files(runtime, arguments, cancel=None):
     action, path, timeout = _files_args(arguments)
     with runtime.lock:
-        target = _ssh_target_for(runtime, arguments.get('name'))
-    result = _invoke_files(target, action, path, timeout, arguments, cancel)
+        target, policy, vault_meta = _ssh_target_and_policy(
+            runtime, arguments.get('name'), arguments
+        )
+    result = _invoke_files(
+        target, action, path, timeout, arguments, cancel,
+        host_key_policy=policy,
+    )
+    trusted = _persist_tofu_key(runtime, policy, vault_meta)
+    if trusted:
+        result['host_key_trusted'] = trusted
     return result, _files_summary(result)
 
 
@@ -741,42 +877,59 @@ def handle_inventory(runtime, arguments):
     kind = (arguments.get('kind') or '').strip().lower()
     if kind == 'groups':
         rows = [
-            {'id': group.id, 'label': group.label}
+            group_row(runtime, group)
             for group in runtime.storage.get_all(Group)
         ]
     elif kind == 'identities':
+        include_inline = _bool_arg(arguments, 'include_inline', False)
         rows = []
         for ident in runtime.storage.get_all(Identity):
-            if ident.is_visible is False:
+            if not include_inline and ident.is_visible is False:
                 continue
-            rows.append({
-                'id': ident.id,
-                'label': ident.label,
-                'username': ident.username,
-                'has_password': bool(ident.password),
-                'ssh_key': ident.ssh_key.label if ident.ssh_key else None,
-            })
+            rows.append(identity_row(ident))
     elif kind == 'keys':
         rows = [
-            {
-                'id': key.id,
-                'label': key.label,
-                'has_private_key': bool(key.private_key),
-            }
+            ssh_key_row(key)
             for key in runtime.storage.get_all(SshKey)
         ]
     elif kind == 'snippets':
         rows = [
             {
                 'id': snippet.id,
+                'remote_id': (
+                    snippet.remote_instance.id
+                    if snippet.remote_instance else None
+                ),
                 'label': snippet.label,
                 'script': snippet.script,
             }
             for snippet in runtime.storage.get_all(Snippet)
         ]
+    elif kind == 'known_hosts':
+        rows = [
+            known_host_row(kh)
+            for kh in runtime.storage.get_all(KnownHost)
+        ]
+    elif kind == 'tags':
+        rows = [
+            {
+                'id': tag.id,
+                'remote_id': (
+                    tag.remote_instance.id if tag.remote_instance else None
+                ),
+                'label': tag.label,
+            }
+            for tag in runtime.storage.get_all(Tag)
+        ]
+    elif kind == 'pf_rules':
+        rows = [
+            pf_rule_row(rule)
+            for rule in runtime.storage.get_all(PFRule)
+        ]
     else:
         raise ToolError(
-            'kind must be groups, identities, keys, or snippets',
+            'kind must be groups, identities, keys, snippets, '
+            'known_hosts, tags, or pf_rules',
             code='invalid_argument',
         )
     data = {'kind': kind, 'items': rows, 'count': len(rows)}
@@ -795,6 +948,7 @@ HANDLERS = {
     'files': handle_files,
     'inventory': handle_inventory,
 }
+HANDLERS.update(make_crud_handlers(ToolError, _auto_sync))
 
 
 # These handlers take runtime.lock only around storage and sync, and accept

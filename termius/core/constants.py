@@ -1,7 +1,7 @@
-"""Runtime constants aligned with Termius desktop 10.0.6."""
+"""Runtime constants aligned with Termius desktop 10.4.1."""
 
 APP_NAME = 'Termius CLI'
-APP_VERSION = '10.0.6'
+APP_VERSION = '10.4.1'
 CLIENT_VERSION = '2.0.0'
 DEVICE_PLATFORM = 'Desktop'
 API_HOST = 'api.termius.com'

@@ -11,6 +11,7 @@ from .exceptions import TermiusException
 from .ssh_control import (
     Deadline, SshCancelled, check_cancel, close_quiet,
 )
+from .ssh_host_keys import HostKeyError
 
 MAX_OUTPUT = 200000
 # Keep at most this many bytes per stream. UTF-8 needs up to 4 bytes per
@@ -88,7 +89,7 @@ def ssh_target(host, ssh_config):
     )
 
 
-def connect_host(target, timeout=60, cancel=None):
+def connect_host(target, timeout=60, cancel=None, host_key_policy=None):
     """Open an SSH client. The caller must close it.
 
     ``timeout`` applies to each connect stage (TCP, banner, auth).
@@ -96,24 +97,30 @@ def connect_host(target, timeout=60, cancel=None):
     """
     check_cancel(cancel)
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    if host_key_policy is not None:
+        client.set_missing_host_key_policy(host_key_policy)
+    else:
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     use_local_keys = not target.password and target.pkey is None
     key = cancel.register(client) if cancel is not None else None
+    connect_kwargs = {
+        'hostname': target.address,
+        'port': target.port,
+        'username': target.username,
+        'password': target.password,
+        'pkey': target.pkey,
+        'timeout': timeout,
+        'banner_timeout': timeout,
+        'auth_timeout': timeout,
+        'allow_agent': use_local_keys,
+        'look_for_keys': use_local_keys,
+    }
+    if host_key_policy is not None and hasattr(host_key_policy, 'transport'):
+        connect_kwargs['transport_factory'] = host_key_policy.transport
     try:
-        client.connect(
-            hostname=target.address,
-            port=target.port,
-            username=target.username,
-            password=target.password,
-            pkey=target.pkey,
-            timeout=timeout,
-            banner_timeout=timeout,
-            auth_timeout=timeout,
-            allow_agent=use_local_keys,
-            look_for_keys=use_local_keys,
-        )
+        client.connect(**connect_kwargs)
         check_cancel(cancel)
-    except SshCancelled:
+    except (SshCancelled, HostKeyError):
         close_quiet(client)
         raise
     except Exception as exc:
@@ -266,7 +273,8 @@ def _exec_command(client, target, username, command, deadline, cancel):
     }
 
 
-def run_host_command(target, command, timeout=60, cancel=None):
+def run_host_command(target, command, timeout=60, cancel=None,
+                     host_key_policy=None):
     """Execute ``command`` on ``target``.
 
     ``timeout`` caps the whole call: connect plus run. When it passes,
@@ -278,7 +286,15 @@ def run_host_command(target, command, timeout=60, cancel=None):
     if not command or not str(command).strip():
         raise SshExecError('Command is empty')
     deadline = Deadline(timeout)
-    client, username = connect_host(target, timeout=timeout, cancel=cancel)
+    if host_key_policy is not None:
+        client, username = connect_host(
+            target, timeout=timeout, cancel=cancel,
+            host_key_policy=host_key_policy,
+        )
+    else:
+        client, username = connect_host(
+            target, timeout=timeout, cancel=cancel,
+        )
     key = cancel.register(client) if cancel is not None else None
     try:
         return _exec_command(

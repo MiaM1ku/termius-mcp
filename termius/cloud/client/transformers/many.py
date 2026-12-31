@@ -8,6 +8,8 @@ from ....core.models.terminal import (
     Host, Group,
     Tag, SshKey,
     Identity, SshConfig,
+    SshConfigIdentity, SharedSshConfigIdentity,
+    KnownHost,
     PFRule, TagHost,
     Snippet
 )
@@ -22,6 +24,13 @@ def _ref_id(value):
     if isinstance(value, dict):
         return value.get('id')
     return value
+
+
+_OPTIONAL_V3_EMPTY_SETS = {
+    'knownhost_set',
+    'sshconfigidentity_set',
+    'sharedsshconfigidentity_set',
+}
 
 
 # pylint: disable=abstract-method
@@ -49,12 +58,15 @@ class SupportedModelsMixin(object):
             return (
                 SshKey, Snippet,
                 Identity, SshConfig,
+                SshConfigIdentity, SharedSshConfigIdentity,
+                KnownHost,
                 Tag, Group,
                 Host, PFRule,
                 TagHost
             )
         return (
             Snippet, SshConfig,
+            KnownHost,
             Tag, Group,
             Host, PFRule,
             TagHost
@@ -103,6 +115,16 @@ class BulkTransformer(CryptoChildTransformerCreatorMixin,
             storage=self.storage, account_manager=self.account_manager
         )
 
+    def _is_v5(self):
+        schema = (
+            getattr(self.account_manager, 'encryption_schema', 'v3')
+            if self.account_manager else 'v3'
+        )
+        return (
+            schema == 'v5'
+            and getattr(self.crypto_controller.cryptor, 'sodium', None) is not None
+        )
+
     def to_model(self, payload):
         """Convert payload with set list."""
         models = {i: [] for i in self.mapping}
@@ -129,10 +151,12 @@ class BulkTransformer(CryptoChildTransformerCreatorMixin,
         return models
 
     def apply_sshconfig_identities(self, payload):
-        """Attach team/shared identities onto ssh_config rows.
+        """Attach personal/shared identities onto ssh_config rows.
 
         v5 ``sshconfig_set`` leaves ``identity`` null; the link lives in
-        ``sharedsshconfigidentity_set`` / ``sshconfigidentity_set``.
+        ``sshconfigidentity_set`` / ``sharedsshconfigidentity_set``.
+        Reconcile both incoming payload rows and stored link models so
+        incremental push responses never drop existing links.
         """
         linked = 0
         for set_name in (
@@ -140,6 +164,16 @@ class BulkTransformer(CryptoChildTransformerCreatorMixin,
         ):
             for row in payload.get(set_name) or []:
                 if self._link_sshconfig_identity(row):
+                    linked += 1
+        for link_model in (SshConfigIdentity, SharedSshConfigIdentity):
+            for link in self.storage.get_all(link_model):
+                ssh_config = link.ssh_config
+                identity = link.identity
+                if not ssh_config or not identity:
+                    continue
+                if not ssh_config.identity or ssh_config.identity.id != identity.id:
+                    ssh_config.identity = identity
+                    self.storage.save(ssh_config)
                     linked += 1
         if linked:
             self.logger.info('Linked %s ssh_config identities', linked)
@@ -164,9 +198,18 @@ class BulkTransformer(CryptoChildTransformerCreatorMixin,
 
     def to_payload(self, model):
         """Convert model to payload with set list."""
+        is_v5 = self._is_v5()
         payload = {}
         payload['last_synced'] = model.pop('last_synced')
-        payload['delete_sets'] = self.deleted_sets_transformer.to_payload(None)
+        raw_delete_sets = self.deleted_sets_transformer.to_payload(None) or {}
+        if is_v5:
+            clean_deletes = {
+                k: v for k, v in raw_delete_sets.items() if v
+            }
+            if clean_deletes:
+                payload['delete_sets'] = clean_deletes
+        else:
+            payload['delete_sets'] = raw_delete_sets
         for set_name, transformer in self.mapping.items():
             internal_model = self.storage.filter(
                 transformer.model_class, any,
@@ -175,26 +218,37 @@ class BulkTransformer(CryptoChildTransformerCreatorMixin,
                     'remote_instance': None
                 }
             )
-            payload[set_name] = [
-                transformer.to_payload(i) for i in internal_model
-            ]
+            items = [transformer.to_payload(i) for i in internal_model]
+            if is_v5:
+                if items:
+                    payload[set_name] = items
+            else:
+                if not items and set_name in _OPTIONAL_V3_EMPTY_SETS:
+                    continue
+                payload[set_name] = items
         return payload
 
     def sort_groups(self, groups):
         """Sort to prevent missing parent groups."""
-        def has_parent(group):
-            return group['parent_group'] is not None
+        def parent_id(group):
+            return _ref_id(group.get('parent_group'))
 
-        sorted_groups = [i for i in groups if not has_parent(i)]
-        not_sorted_groups = [i for i in groups if has_parent(i)]
-        added_group_id = [i['id'] for i in sorted_groups]
+        sorted_groups = [i for i in groups if parent_id(i) is None]
+        not_sorted_groups = [i for i in groups if parent_id(i) is not None]
+        added_group_id = {i.get('id') for i in sorted_groups}
 
         while not_sorted_groups:
+            progressed = False
             for i in not_sorted_groups[:]:
-                if i['parent_group']['id'] in added_group_id:
+                if parent_id(i) in added_group_id:
                     sorted_groups.append(i)
-                    added_group_id.append(i['id'])
+                    added_group_id.add(i.get('id'))
                     not_sorted_groups.remove(i)
+                    progressed = True
+            if not progressed:
+                # Parents may already exist in storage from an earlier sync.
+                sorted_groups.extend(not_sorted_groups)
+                break
 
         return sorted_groups
 

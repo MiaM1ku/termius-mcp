@@ -105,6 +105,29 @@ class ApplicationStorage(object):
 
         return saved_model
 
+    def save_dirty(self, original_model):
+        """Save a locally created or modified model for cloud push.
+
+        Unlike ``save()`` under ``SyncSaveStrategy``, this keeps existing
+        remote models marked ``updated`` so ``BulkTransformer.to_payload``
+        includes them in the next push.
+        """
+        orig_saver = self.strategies.saver
+        self.strategies = Strategies(
+            self.strategies.getter,
+            SaveStrategy(self),
+            self.strategies.deleter,
+        )
+        try:
+            saved = self.save(original_model)
+        finally:
+            self.strategies = Strategies(
+                self.strategies.getter,
+                orig_saver,
+                self.strategies.deleter,
+            )
+        return saved
+
     def create(self, model):
         """Add new model in it's list."""
         assert not getattr(model, model.id_name)

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Module with user data models."""
+import base64
 from datetime import datetime
+import hashlib
 from operator import attrgetter
 from .base import Model, Field
 
@@ -12,7 +14,8 @@ class Tag(Model):
         'label': Field(str, False, '')
     }
     set_name = 'tag_set'
-    crypto_fields = fields
+    crypto_fields = {'label'}
+    plain_fields = set()
 
 
 class Snippet(Model):
@@ -23,7 +26,8 @@ class Snippet(Model):
         'script': Field(str, False, ''),
     }
     set_name = 'snippet_set'
-    crypto_fields = fields
+    crypto_fields = {'label', 'script'}
+    plain_fields = set()
 
 
 class SshKey(Model):
@@ -37,6 +41,7 @@ class SshKey(Model):
     }
     set_name = 'sshkeycrypt_set'
     crypto_fields = {'label', 'private_key', 'public_key', 'passphrase'}
+    plain_fields = set()
 
 
 class Identity(Model):
@@ -46,12 +51,13 @@ class Identity(Model):
         'label': Field(str, False, ''),
         'username': Field(str, False, ''),
         'password': Field(str, False, None),
-        'is_visible': Field(str, False, False),
+        'is_visible': Field(bool, False, False),
         'ssh_key': Field(SshKey, False, None),
     }
     mergable_fields = {'username', 'password', 'ssh_key'}
     set_name = 'identity_set'
     crypto_fields = {'label', 'username', 'password'}
+    plain_fields = {'is_visible'}
 
 
 class SshConfig(Model):
@@ -94,6 +100,14 @@ class SshConfig(Model):
         'use_mosh',
     }
     set_name = 'sshconfig_set'
+    crypto_fields = {'env_variables'}
+    sodium_crypto_fields = {'mosh_server_command'}
+    plain_fields = {
+        'agent_forwarding', 'charset', 'color_scheme', 'port', 'use_mosh',
+        'strict_host_key_check', 'use_ssh_key', 'timeout',
+        'keep_alive_packages', 'font_size', 'cursor_blink',
+    }
+    v5_omit_relations = {'identity'}
 
     def get_ssh_key(self):
         """Retrieve ssh key instance."""
@@ -159,6 +173,8 @@ class Group(SshConfigMixin, Model):
     }
     set_name = 'group_set'
     crypto_fields = {'label', }
+    plain_fields = set()
+    common_extra_fields = {'credentials_mode'}
 
 
 Group.fields['parent_group'] = Field(Group, False, None)
@@ -178,6 +194,8 @@ class Host(SshConfigMixin, Model):
     }
     set_name = 'host_set'
     crypto_fields = {'label', 'address'}
+    plain_fields = {'os_name'}
+    common_extra_fields = {'credentials_mode'}
 
     def update_interaction_date(self):
         """Set current UTC Time to interaction date."""
@@ -197,6 +215,84 @@ class TagHost(Model):
     set_name = 'taghost_set'
 
 
+class SshConfigIdentity(Model):
+    """Model for personal ssh_config <-> identity link (v4/v5 sync)."""
+
+    fields = {
+        'ssh_config': Field(SshConfig, False, None),
+        'identity': Field(Identity, False, None),
+    }
+    set_name = 'sshconfigidentity_set'
+
+
+class SharedSshConfigIdentity(Model):
+    """Model for shared vault ssh_config <-> identity link (v4/v5 sync)."""
+
+    fields = {
+        'ssh_config': Field(SshConfig, False, None),
+        'identity': Field(Identity, False, None),
+    }
+    set_name = 'sharedsshconfigidentity_set'
+
+
+class KnownHost(Model):
+    """Model for Termius Cloud synced SSH known host fingerprint."""
+
+    fields = {
+        'hostnames': Field(str, False, ''),
+        'key': Field(str, False, ''),
+        'marker': Field(str, False, ''),
+        'comment': Field(str, False, ''),
+    }
+    set_name = 'knownhost_set'
+    crypto_fields = {'hostnames', 'key'}
+    plain_fields = set()
+
+    @staticmethod
+    def build_hostname(address, port=22):
+        """Format endpoint matching Termius desktop KnownHost.buildHostName."""
+        port = int(port or 22)
+        if port == 22:
+            return str(address)
+        return '[{}]:{}'.format(address, port)
+
+    def to_openssh_format(self):
+        """Render as one OpenSSH known_hosts line."""
+        parts = []
+        if self.marker:
+            parts.append(str(self.marker))
+        parts.append(str(self.hostnames or ''))
+        parts.append(str(self.key or ''))
+        if self.comment:
+            parts.append(str(self.comment))
+        return ' '.join(part for part in parts if part).strip()
+
+    @property
+    def key_type(self):
+        """Return OpenSSH key type (e.g. ssh-ed25519), or None."""
+        parts = (self.key or '').strip().split()
+        return parts[0] if parts else None
+
+    @property
+    def key_base64(self):
+        """Return base64 public key blob, or None."""
+        parts = (self.key or '').strip().split()
+        return parts[1] if len(parts) >= 2 else None
+
+    @property
+    def fingerprint(self):
+        """Return OpenSSH SHA256:... fingerprint, or None."""
+        b64 = self.key_base64
+        if not b64:
+            return None
+        try:
+            raw = base64.b64decode(b64)
+        except Exception:
+            return None
+        digest = hashlib.sha256(raw).digest()
+        return 'SHA256:' + base64.b64encode(digest).decode('ascii').rstrip('=')
+
+
 class PFRule(Model):
     """Model for port forwarding."""
 
@@ -210,7 +306,9 @@ class PFRule(Model):
         'remote_port': Field(int, False, 22),
     }
     set_name = 'pfrule_set'
-    crypto_fields = {'label', 'hostname'}
+    crypto_fields = {'hostname'}
+    sodium_crypto_fields = {'label'}
+    plain_fields = {'bound_address', 'local_port', 'pf_type', 'remote_port'}
 
     binding_getter = {
         'Local Rule': attrgetter(
@@ -231,6 +329,8 @@ class PFRule(Model):
 clean_order = reversed((
     SshKey, Snippet,
     Identity, SshConfig,
+    SshConfigIdentity, SharedSshConfigIdentity,
+    KnownHost,
     Tag, Group,
     Host, PFRule,
     TagHost

@@ -61,12 +61,21 @@ class RemoteInstance(AbstractModel):
         # States could be one of 'created' / 'updated' / 'synced'
         'state': Field(str, False, 'synced'),
         'updated_at': Field(str, False, None),
+        'is_shared': Field(bool, False, False),
+        'encrypted_with': Field(int, False, None),
+        'raw_content': Field(dict, False, None),
     }
 
     def init_from_payload(self, response_payload):
         """Update remote instance field with response payload ones."""
         for i, field in self.fields.items():
-            setattr(self, i, response_payload.pop(i, field.default))
+            if i == 'raw_content':
+                raw = response_payload.pop('_raw_content', None)
+                if raw is None:
+                    raw = response_payload.pop('raw_content', field.default)
+                setattr(self, i, raw)
+            else:
+                setattr(self, i, response_payload.pop(i, field.default))
 
 
 class Model(AbstractModel):
@@ -140,7 +149,9 @@ class DeleteSets(AbstractModel):
         'taghost_set': Field(list, False, None),
         'pfrule_set': Field(list, False, None),
         'knownhost_set': Field(list, False, None),
-        'telnetconfig_set': Field(list, False, None)
+        'telnetconfig_set': Field(list, False, None),
+        'sshconfigidentity_set': Field(list, False, None),
+        'sharedsshconfigidentity_set': Field(list, False, None),
     }
     set_name = 'delete_sets'
     default_field_value = list
@@ -155,7 +166,7 @@ class DeleteSets(AbstractModel):
 
     def store(self, model):
         """Add model id to deleted_sets."""
-        if not model.remote_instance:
+        if not model.remote_instance or model.remote_instance.id is None:
             return
 
         def union(existed_set):

@@ -6,7 +6,7 @@ from operator import attrgetter
 from ....core.models.base import RemoteInstance
 from ....core.exceptions import DoesNotExistException, SkipField
 from ....core.models.terminal import (
-    SshKey, Identity,
+    SshKey, Identity, SshConfigIdentity, SharedSshConfigIdentity,
 )
 from .base import Transformer, DeletBadEncrypted
 from .utils import id_getter, map_zip_model_fields
@@ -31,7 +31,9 @@ class BulkEntryBaseTransformer(Transformer):
         )
         self.skip = (
             not self.sync_keys and
-            self.model_class in (SshKey, Identity)
+            self.model_class in (
+                SshKey, Identity, SshConfigIdentity, SharedSshConfigIdentity,
+            )
         )
 
 
@@ -47,6 +49,13 @@ class BulkPrimaryKeyTransformer(BulkEntryBaseTransformer):
             return None
         if self.skip:
             raise SkipField
+        if isinstance(payload, str) and '/' in payload:
+            _, raw_local = payload.split('/', 1)
+            try:
+                local_id = int(raw_local)
+            except (TypeError, ValueError):
+                local_id = raw_local
+            return self.storage.get_single_by_id(self.model_class, local_id)
 
         remote_instance_id = self.id_from_payload(payload)
         model = self.storage.get(
@@ -61,7 +70,7 @@ class BulkPrimaryKeyTransformer(BulkEntryBaseTransformer):
             raise SkipField
         if not model:
             return None
-        if model.remote_instance:
+        if model.remote_instance and model.remote_instance.id is not None:
             return model.remote_instance.id
         return '{model.set_name}/{model.id}'.format(model=model)
 
@@ -82,6 +91,9 @@ class GetPrimaryKeyTransformerMixin(object):
         )
 
 
+_V3_REMOTE_FIELDS = ('id', 'state', 'updated_at')
+
+
 class BulkEntryTransformer(GetPrimaryKeyTransformerMixin,
                            BulkPrimaryKeyTransformer):
     """Transformer for complete model."""
@@ -90,7 +102,7 @@ class BulkEntryTransformer(GetPrimaryKeyTransformerMixin,
         """Create new Transformer."""
         super(BulkEntryTransformer, self).__init__(**kwargs)
         self.attrgetter = attrgetter(*self.model_class.fields)
-        self.remote_instance_attrgetter = attrgetter(*RemoteInstance.fields)
+        self.remote_instance_attrgetter = attrgetter(*_V3_REMOTE_FIELDS)
 
     def to_payload(self, model):
         """Convert model to payload."""
@@ -98,10 +110,8 @@ class BulkEntryTransformer(GetPrimaryKeyTransformerMixin,
             raise SkipField
         payload = dict(map_zip_model_fields(model, self.attrgetter))
         if model.remote_instance:
-            zipped_remote_instance = map_zip_model_fields(
-                model.remote_instance, self.remote_instance_attrgetter
-            )
-            payload.update(zipped_remote_instance)
+            for key in _V3_REMOTE_FIELDS:
+                payload[key] = getattr(model.remote_instance, key, None)
 
         for field, mapping in model.fields.items():
             self.serialize_field(payload, model, field, mapping)
@@ -125,6 +135,22 @@ class BulkEntryTransformer(GetPrimaryKeyTransformerMixin,
         related_transformer = self.get_primary_key_transformer(mapping.model)
         fk_payload = related_transformer.to_payload(getattr(model, field))
         return fk_payload
+
+    def serialize_relations(self, model, omit=()):
+        """Serialize all FK relations of model for v5 push."""
+        relations = {}
+        omit_set = set(omit or ())
+        for field in model.fk_field_names():
+            if field in omit_set:
+                continue
+            mapping = model.fields[field]
+            try:
+                relations[field] = self.serialize_related_field(
+                    model, field, mapping
+                )
+            except SkipField:
+                continue
+        return relations
 
     def to_model(self, payload):
         """Convert payload to model."""
@@ -160,9 +186,28 @@ class BulkEntryTransformer(GetPrimaryKeyTransformerMixin,
         try:
             model = self.get_model(payload)
         except DoesNotExistException:
-            model = self.initialize_model()
+            model = None
+            raw_local = payload.get('local_id')
+            if raw_local is not None:
+                try:
+                    local_id = int(raw_local)
+                except (TypeError, ValueError):
+                    local_id = raw_local
+                try:
+                    model = self.storage.get_single_by_id(
+                        self.model_class, local_id
+                    )
+                except DoesNotExistException:
+                    model = None
+            if model is None:
+                model = self.initialize_model()
 
-        model.id = payload.get('local_id', model.id)
+        raw_local = payload.get('local_id')
+        if raw_local is not None:
+            try:
+                model.id = int(raw_local)
+            except (TypeError, ValueError):
+                model.id = raw_local
         return model
 
     def get_model(self, payload):
@@ -198,6 +243,16 @@ class CryptoBulkEntryTransformer(BulkEntryTransformer):
         super(CryptoBulkEntryTransformer, self).__init__(**kwargs)
         self.crypto_controller = crypto_controller
 
+    def _use_v5_push(self):
+        schema = (
+            getattr(self.account_manager, 'encryption_schema', 'v3')
+            if self.account_manager else 'v3'
+        )
+        return (
+            schema == 'v5'
+            and getattr(self.crypto_controller.cryptor, 'sodium', None) is not None
+        )
+
     def to_model(self, payload):
         """Decrypt model after serialization."""
         payload = self.crypto_controller.decrypt_payload(
@@ -205,7 +260,12 @@ class CryptoBulkEntryTransformer(BulkEntryTransformer):
         )
         if isinstance(payload, dict) and payload.get('_undecryptable'):
             raise SkipField
+        decrypted_v5 = (
+            isinstance(payload, dict) and payload.pop('_decrypted_v5', False)
+        )
         model = super(CryptoBulkEntryTransformer, self).to_model(payload)
+        if decrypted_v5:
+            return self.storage.save(model)
         try:
             descrypted_model = self.crypto_controller.decrypt(model)
         except self.crypto_controller.bad_encrypted_exception:
@@ -214,6 +274,13 @@ class CryptoBulkEntryTransformer(BulkEntryTransformer):
 
     def to_payload(self, model):
         """Encrypt model before deserialization."""
+        if self.skip:
+            raise SkipField
+        if self._use_v5_push():
+            relations = self.serialize_relations(
+                model, omit=getattr(type(model), 'v5_omit_relations', ())
+            )
+            return self.crypto_controller.encrypt_v5_payload(model, relations)
         encrypted_model = self.crypto_controller.encrypt(model)
         return super(CryptoBulkEntryTransformer, self).to_payload(
             encrypted_model

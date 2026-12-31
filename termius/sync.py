@@ -96,12 +96,12 @@ def is_stale(config, ttl=None):
     return age >= ttl
 
 
-def pull(runtime, password):
-    """Decrypt and replace the local vault from Termius Cloud."""
+def _build_controller(runtime, password):
+    """Construct an ApiController with unlocked personal + vault keys."""
     encryption_salt, hmac_salt = require_signed_in(runtime.config)
     if not password:
         raise VaultPasswordRequired(
-            'Vault password is required to pull. Pass password or remember it.'
+            'Vault password is required to sync. Pass password or remember it.'
         )
     cryptor = UnifiedCryptor(password, encryption_salt, hmac_salt)
     controller = ApiController(runtime.storage, runtime.config, cryptor)
@@ -118,6 +118,12 @@ def pull(runtime, password):
         controller.api, runtime.config, cryptor, pkset
     )
     cryptor._sodium = None
+    return controller
+
+
+def pull(runtime, password):
+    """Decrypt and replace the local vault from Termius Cloud."""
+    controller = _build_controller(runtime, password)
     with runtime.storage:
         controller.get_settings()
         controller.get_bulk()
@@ -128,14 +134,52 @@ def pull(runtime, password):
     }
 
 
+def push(runtime, password):
+    """Push dirty local changes and delete_sets to Termius Cloud."""
+    controller = _build_controller(runtime, password)
+    with runtime.storage:
+        controller.post_bulk()
+    return {
+        'ok': True,
+        'last_synced': last_synced_raw(runtime.config),
+        'hosts': _count(runtime, 'Host'),
+    }
+
+
+def sync_mutation(runtime, mutate_fn):
+    """Run ``mutate_fn(runtime)``, push to Termius Cloud, and persist.
+
+    Ensures the local vault is fresh first so ``last_synced`` and remote
+    ``updated_at`` timestamps are current. If mutation or cloud push fails,
+    reloads storage from disk so no uncommitted dirty state leaks.
+    """
+    require_signed_in(runtime.config)
+    password = require_vault(runtime)
+    ensure_fresh(runtime)
+    controller = _build_controller(runtime, password)
+    try:
+        result = mutate_fn(runtime)
+        controller.post_bulk()
+    except Exception:
+        runtime.reload_storage()
+        raise
+    runtime.storage.driver.sync()
+    return result
+
+
 def _count(runtime, name):
-    from .core.models.terminal import Group, Host, Identity, SshKey, Snippet
+    from .core.models.terminal import (
+        Group, Host, Identity, KnownHost, PFRule, Snippet, SshKey, Tag,
+    )
     models = {
         'Host': Host,
         'Group': Group,
         'Identity': Identity,
         'SshKey': SshKey,
         'Snippet': Snippet,
+        'KnownHost': KnownHost,
+        'Tag': Tag,
+        'PFRule': PFRule,
     }
     return len(runtime.storage.get_all(models[name]))
 
@@ -155,14 +199,19 @@ def ensure_fresh(runtime, ttl=None):
 
 
 def inventory_counts(runtime):
-    """Return host/group/identity/key/snippet counts."""
-    from .core.models.terminal import Group, Host, Identity, SshKey, Snippet
+    """Return vault entity counts."""
+    from .core.models.terminal import (
+        Group, Host, Identity, KnownHost, PFRule, Snippet, SshKey, Tag,
+    )
     return {
         'hosts': len(runtime.storage.get_all(Host)),
         'groups': len(runtime.storage.get_all(Group)),
         'identities': len(runtime.storage.get_all(Identity)),
         'keys': len(runtime.storage.get_all(SshKey)),
         'snippets': len(runtime.storage.get_all(Snippet)),
+        'known_hosts': len(runtime.storage.get_all(KnownHost)),
+        'tags': len(runtime.storage.get_all(Tag)),
+        'pf_rules': len(runtime.storage.get_all(PFRule)),
     }
 
 

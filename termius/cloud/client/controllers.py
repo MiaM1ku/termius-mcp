@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
 """Module for sync api controller."""
+import base64
+import json
 from logging import getLogger
 from .transformers.many import BulkTransformer
 from .transformers.single import SettingsTransformer
+from .cryptor import CryptorException
+from .keyring import _encrypted_with_id
 from ...core.api import API
+from ...core.utils import to_str
 from ...account.managers import AccountManager
 from ...core.exceptions import ApiError
 
@@ -29,12 +34,83 @@ class CryptoController(object):
             return value
         if cryptor is self.cryptor:
             return cryptor.decrypt(value)
-        import base64
         from ...core.utils import to_bytes
         raw = value
         if isinstance(value, str):
             raw = base64.b64decode(to_bytes(value))
         return cryptor.decrypt(raw)
+
+    def _resolve_v5_cryptor(self, model):
+        """Pick the SodiumSecretCryptor for personal or shared-vault push."""
+        remote = getattr(model, 'remote_instance', None)
+        encrypted_with = (
+            _encrypted_with_id(getattr(remote, 'encrypted_with', None))
+            if remote else None
+        )
+        is_shared = bool(getattr(remote, 'is_shared', False)) if remote else False
+        if encrypted_with is not None or is_shared:
+            keyring = getattr(self.cryptor, 'keyring', None)
+            vault = None
+            if keyring and encrypted_with is not None:
+                vault = (
+                    keyring.vaults.get(encrypted_with)
+                    or keyring.vaults.get(str(encrypted_with))
+                )
+            if vault is None:
+                raise CryptorException(
+                    'Missing vault encryption key for shared entity '
+                    '(encrypted_with={})'.format(encrypted_with)
+                )
+            return vault, encrypted_with, True
+        sodium = getattr(self.cryptor, 'sodium', None)
+        if sodium is None:
+            raise CryptorException('Sodium cryptor is not available for v5')
+        return sodium, None, False
+
+    def encrypt_v5_payload(self, model, relations):
+        """Build a Termius 10.4.1 v5 push payload with encrypted ``content``."""
+        model_cls = type(model)
+        sodium, encrypted_with, is_shared = self._resolve_v5_cryptor(model)
+        remote = getattr(model, 'remote_instance', None)
+        blob = {'version': getattr(model_cls, 'v5_version', 1)}
+        raw_content = getattr(remote, 'raw_content', None) if remote else None
+        if isinstance(raw_content, dict):
+            blob.update(raw_content)
+
+        content_fields = (
+            set(getattr(model_cls, 'crypto_fields', ()) or ())
+            | set(getattr(model_cls, 'sodium_crypto_fields', ()) or ())
+            | set(getattr(model_cls, 'plain_fields', ()) or ())
+        )
+        for field in content_fields:
+            if field in model:
+                blob[field] = model.get(field)
+
+        encoded_json = json.dumps(blob, separators=(',', ':'))
+        encrypted_content = to_str(
+            base64.b64encode(sodium.encrypt(encoded_json))
+        )
+
+        payload = {}
+        if remote and remote.id is not None:
+            payload['id'] = remote.id
+            if remote.updated_at is not None:
+                payload['updated_at'] = remote.updated_at
+        else:
+            payload['local_id'] = model.id
+
+        if encrypted_with is not None:
+            payload['encrypted_with'] = encrypted_with
+        else:
+            payload['is_shared'] = bool(is_shared)
+
+        for extra_field in getattr(model_cls, 'common_extra_fields', ()) or ():
+            if extra_field in model and model.get(extra_field) is not None:
+                payload[extra_field] = model.get(extra_field)
+
+        payload['content'] = encrypted_content
+        payload.update(relations)
+        return payload
 
     def decrypt_payload(self, payload, crypto_fields=None):
         """Decrypt a raw sync payload, including v5 ``content`` blobs."""
@@ -55,18 +131,27 @@ class CryptoController(object):
                 payload['_undecryptable'] = True
                 return payload
             if isinstance(plain, str) and plain.startswith('{'):
-                import json
                 try:
                     blob = json.loads(plain)
                 except ValueError:
                     blob = {}
                 if isinstance(blob, dict):
                     payload = dict(payload)
+                    payload['_raw_content'] = dict(blob)
+                    payload['_decrypted_v5'] = True
+                    if 'encrypted_with' in payload:
+                        payload['encrypted_with'] = _encrypted_with_id(
+                            payload.get('encrypted_with')
+                        )
                     payload.update(blob)
                     payload.pop('content', None)
             return payload
         if crypto_fields:
             payload = dict(payload)
+            if 'encrypted_with' in payload:
+                payload['encrypted_with'] = _encrypted_with_id(
+                    payload.get('encrypted_with')
+                )
             for field in crypto_fields:
                 value = payload.get(field)
                 if isinstance(value, str) and value:
@@ -77,8 +162,8 @@ class CryptoController(object):
         return payload
 
     def encrypt(self, model):
-        """Encrypt fields."""
-        return self._mutate_fields(model, self.cryptor.encrypt)
+        """Encrypt fields on a shallow copy of model."""
+        return self._mutate_fields(model.copy(), self.cryptor.encrypt)
 
     def decrypt(self, model):
         """Decrypt fields."""
@@ -131,18 +216,36 @@ class ApiController(object):
         """Send local instances."""
         mapped = self.mapping['bulk']
         model = {}
-        model['last_synced'] = self.config.get(
-            'CloudSynchronization', 'last_synced'
+        last_synced = self.config.get_safe(
+            'CloudSynchronization', 'last_synced', default=''
         )
-        assert model['last_synced']
+        model['last_synced'] = last_synced or '1970-01-01T00:00:00.000Z'
+        transformer = self._create_transformer(mapped)
+        payload = transformer.to_payload(dict(model))
+        has_changes = any(
+            bool(v) for k, v in payload.items()
+            if k not in ('last_synced', 'delete_sets')
+        ) or any(
+            bool(v) for v in (payload.get('delete_sets') or {}).values()
+        )
+        if not has_changes:
+            return {'last_synced': last_synced, 'skipped': True}
         try:
-            out_model = self._post(mapped, model)
-        except Exception:
-            mapped = self.mapping['bulk_legacy']
-            out_model = self._post(mapped, model)
-        self.config.set('CloudSynchronization', 'last_synced',
-                        out_model['last_synced'])
-        self.config.write()
+            response = self.api.post(mapped['url'], payload)
+            out_model = transformer.to_model(response)
+        except ApiError as exc:
+            if getattr(exc, 'status', None) in (404, 405):
+                mapped = self.mapping['bulk_legacy']
+                out_model = self._post(mapped, model)
+            else:
+                raise
+        if payload.get('delete_sets'):
+            self.storage.confirm_delete(payload['delete_sets'])
+        if out_model.get('last_synced'):
+            self.config.set('CloudSynchronization', 'last_synced',
+                            out_model['last_synced'])
+            self.config.write()
+        return out_model
 
     def put_setting(self):
         """Send local settings."""

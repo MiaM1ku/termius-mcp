@@ -10,7 +10,7 @@
 
 `termius login` 从终端登录。它支持 Google SSO、邮箱加密码，以及 OTP。
 
-本仓库对接 **Termius desktop 10.0.6** API（DeviceToken、SRP / gRPC 登录、RNCryptor v3 和 Sodium v4/v5、`v4/terminal/sync/`）。
+本仓库对接 **Termius desktop 10.4.1** API（DeviceToken、SRP / gRPC 登录、RNCryptor v3 和 Sodium v4/v5、双向 `v4/terminal/sync/`）。
 
 ## 安装
 
@@ -205,12 +205,22 @@ termius logout
 | `login` | `method=email` 需要用户名和密码，或 `method=google` 获取 SSO URL |
 | `login_complete` | 用 `callback_url` 和保险库密码完成 Google SSO |
 | `logout` | 清除会话、已记住的密码和本地清单 |
-| `sync` | 立即强制拉取，也是传入并记住保险库密码的入口 |
-| `hosts` | 列出主机（可选 `query`）。缓存超过 600 秒时拉取。拉取失败则返回本地缓存 |
-| `host` | 一台主机 + 合并后的 SSH 设置 + `ssh_command`。缓存超过 600 秒时拉取。拉取失败则返回本地缓存 |
-| `exec` | 通过 SSH 运行远程命令 |
+| `sync` | 立即强制同步（`direction=pull\|push\|both`），也是传入并记住保险库密码的入口 |
+| `hosts` | 列出主机（可选 `query`、`group`、`tag`）。缓存超过 600 秒时拉取。拉取失败则返回本地缓存 |
+| `host` | 一台主机 + 合并后的 SSH 设置 + 标签 + 云端可信指纹 + `ssh_command`。缓存超过 600 秒时拉取 |
+| `host_create` | 创建主机（地址、端口、分组、可复用身份或内联凭据、SSH 选项、标签）并推送到 Termius Cloud |
+| `host_update` | 修改主机信息、分组、凭据、SSH 配置或标签，并推送到 Termius Cloud |
+| `host_delete` | 删除主机及其关联 SSH 配置和链接，并同步到 Termius Cloud |
+| `known_hosts` | 主机信任同步（`list\|probe\|trust\|remove\|import_local\|export_local`），对接 Termius 云端 `knownhost_set` 与本地 `~/.ssh/known_hosts` |
+| `identity` | 凭证/身份管理（`get\|create\|update\|delete`），支持修改可复用身份或按 ID 修改内联身份 |
+| `ssh_key` | SSH 密钥管理（`get\|create\|generate\|update\|delete`），支持导入和生成 Ed25519/RSA 密钥 |
+| `group` | 主机分组管理（`get\|create\|update\|delete`），支持嵌套分组和继承 SSH 配置/凭据 |
+| `snippet` | 代码片段管理（`get\|create\|update\|delete`） |
+| `tag` | 标签管理及主机绑定（`create\|update\|delete\|assign\|unassign`） |
+| `pf_rule` | 端口转发规则管理（`get\|create\|update\|delete`） |
+| `exec` | 通过 SSH 运行远程命令（可选 `verify_host_key=strict\|tofu\|off` 按云端 `knownhost_set` 校验指纹） |
 | `files` | SFTP list / stat / read / write / get / put / mkdir / rm / rename |
-| `inventory` | `kind=groups\|identities\|keys\|snippets` |
+| `inventory` | `kind=groups\|identities\|keys\|snippets\|known_hosts\|tags\|pf_rules` |
 
 `hosts` 和 `host` 在本地缓存超过 600 秒时拉取。拉取失败时，它们返回本地缓存，并把 `stale` 设为 true。`sync_error` 是这次拉取的错误。没有登录或没有保险库密码时仍然报错。`exec`、`files` 和 `inventory` 在本地缓存早于 `TERMIUS_SYNC_TTL` 时拉取，前提是保险库密码可用。这三个工具在拉取失败时仍然让这次调用失败。
 
@@ -281,4 +291,4 @@ Termius Cloud 目前有两种个人加密方案：
 
 ## 许可证
 
-见 [LICENSE](LICENSE)。
+GNU Affero General Public License v3.0 或更高版本（AGPL-3.0-or-later），见 [LICENSE](LICENSE)。

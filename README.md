@@ -15,8 +15,8 @@ lookup, SSH exec, and SFTP file transfer are tools.
 `termius login` signs in from a terminal. Use it for Google SSO, email and
 password, and OTP.
 
-This tree talks to **Termius desktop 10.0.6** APIs (DeviceToken, SRP / gRPC
-login, RNCryptor v3 and Sodium v4/v5, `v4/terminal/sync/`).
+This tree talks to **Termius desktop 10.4.1** APIs (DeviceToken, SRP / gRPC
+login, RNCryptor v3 and Sodium v4/v5, bidirectional `v4/terminal/sync/`).
 
 ## Install
 
@@ -240,12 +240,22 @@ Call `status` first.
 | `login` | `method=email` with username + password, or `method=google` to get an SSO URL |
 | `login_complete` | Finish Google SSO with `callback_url` + vault password |
 | `logout` | Clear the session, remembered password, and local inventory |
-| `sync` | Force a pull now; also how you pass and remember the vault password |
-| `hosts` | List hosts (optional `query`). Pulls when the cache is older than 600 seconds. Returns the local cache if the pull fails |
-| `host` | One host + merged SSH settings + `ssh_command`. Pulls when the cache is older than 600 seconds. Returns the local cache if the pull fails |
-| `exec` | Run a remote command over SSH |
+| `sync` | Force `direction=pull\|push\|both` now; also how you pass and remember the vault password |
+| `hosts` | List hosts (optional `query`, `group`, `tag`). Pulls when the cache is older than 600 seconds. Returns the local cache if the pull fails |
+| `host` | One host + merged SSH settings + tags + Termius known host fingerprints + `ssh_command`. Pulls when the cache is older than 600 seconds |
+| `host_create` | Create a host (address, port, group, reusable identity or inline credentials, SSH options, tags) and push to Termius Cloud |
+| `host_update` | Update an existing host's metadata, group, credentials, SSH settings, or tags and push to Termius Cloud |
+| `host_delete` | Delete a host and its owned SSH config/links from Termius Cloud |
+| `known_hosts` | Host trust sync (`list\|probe\|trust\|remove\|import_local\|export_local`) with Termius Cloud `knownhost_set` and local `~/.ssh/known_hosts` |
+| `identity` | Credential management (`get\|create\|update\|delete`) for reusable keychain identities (and inline identities by id) |
+| `ssh_key` | SSH key management (`get\|create\|generate\|update\|delete`) in Termius Cloud |
+| `group` | Host group management (`get\|create\|update\|delete`) with nesting and inherited SSH config/credentials |
+| `snippet` | Snippet management (`get\|create\|update\|delete`) |
+| `tag` | Tag management (`create\|update\|delete\|assign\|unassign`) |
+| `pf_rule` | Port forwarding rule management (`get\|create\|update\|delete`) |
+| `exec` | Run a remote command over SSH (optional `verify_host_key=strict\|tofu\|off` against Termius `knownhost_set`) |
 | `files` | SFTP list / stat / read / write / get / put / mkdir / rm / rename |
-| `inventory` | `kind=groups\|identities\|keys\|snippets` |
+| `inventory` | `kind=groups\|identities\|keys\|snippets\|known_hosts\|tags\|pf_rules` |
 
 `hosts` and `host` pull when the local cache is older than 600 seconds.
 If that pull fails, they return the local cache and set `stale` to true.
@@ -377,4 +387,4 @@ Team vaults: `sync` / auto-pull loads `/api/v4/team/vault/keys/`, unwraps each `
 
 ## License
 
-See [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later). See [LICENSE](LICENSE).

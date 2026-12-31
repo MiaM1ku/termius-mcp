@@ -321,7 +321,7 @@ class ToolsTest(unittest.TestCase):
         self._sign_in()
         with patch('termius.mcp.tools.ensure_fresh', return_value={}):
             with self.assertRaises(ToolError) as caught:
-                call_tool(self.runtime, 'inventory', {'kind': 'tags'})
+                call_tool(self.runtime, 'inventory', {'kind': 'bogus'})
         self.assertEqual(caught.exception.code, 'invalid_argument')
 
     def test_unknown_tool(self):
@@ -405,7 +405,7 @@ class ToolsTest(unittest.TestCase):
         self.assertEqual(parsed, result['structuredContent'])
         self.assertFalse(parsed['logged_in'])
 
-    def test_tools_list_has_ten(self):
+    def test_tools_list_has_twenty(self):
         response = handle_rpc(self.runtime, {
             'jsonrpc': '2.0',
             'id': 2,
@@ -418,6 +418,9 @@ class ToolsTest(unittest.TestCase):
             [
                 'status', 'login', 'login_complete', 'logout', 'sync',
                 'hosts', 'host', 'exec', 'files', 'inventory',
+                'host_create', 'host_update', 'host_delete',
+                'known_hosts', 'identity', 'ssh_key', 'group',
+                'snippet', 'tag', 'pf_rule',
             ],
         )
         for tool in tools:

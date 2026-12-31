@@ -324,7 +324,7 @@ def _with_host_meta(payload, target, username, action):
 
 
 def run_file_action(target, action, path, timeout=60, extra=None,
-                    cancel=None):
+                    cancel=None, host_key_policy=None):
     """Run one SFTP action on ``target``.
 
     ``timeout`` caps the whole call: connect plus transfer. When it
@@ -338,7 +338,15 @@ def run_file_action(target, action, path, timeout=60, extra=None,
             'Unknown files action: {}'.format(action)
         )
     deadline = Deadline(timeout)
-    client, username = connect_host(target, timeout=timeout, cancel=cancel)
+    if host_key_policy is not None:
+        client, username = connect_host(
+            target, timeout=timeout, cancel=cancel,
+            host_key_policy=host_key_policy,
+        )
+    else:
+        client, username = connect_host(
+            target, timeout=timeout, cancel=cancel,
+        )
     key = cancel.register(client) if cancel is not None else None
     watchdog = Watchdog(client, deadline.remaining())
     try:

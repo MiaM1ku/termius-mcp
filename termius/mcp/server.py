@@ -25,11 +25,13 @@ PROTOCOL_VERSION = '2025-11-25'
 LOGGER = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
-    'Termius Cloud inventory, SSH exec, and SFTP files. Call status first. '
-    'If not signed in, use login (google is two-step: login then '
-    'login_complete). hosts, host, exec, files, and inventory auto-pull '
-    'the vault when a password is remembered. Never echo vault or host '
-    'passwords.'
+    'Termius Cloud inventory, vault management, host trust sync, SSH exec, '
+    'and SFTP files. Call status first. If not signed in, use login (google '
+    'is two-step: login then login_complete). hosts, host, exec, files, and '
+    'inventory auto-pull the vault when a password is remembered. Use '
+    'host_create, host_update, host_delete, known_hosts, identity, ssh_key, '
+    'group, snippet, tag, and pf_rule to create, update, delete, and sync '
+    'entities with Termius Cloud. Never echo vault, host, or key secrets.'
 )
 
 
@@ -47,10 +49,12 @@ def _ok(data, summary):
     }
 
 
-def _error_result(message, code=None):
+def _error_result(message, code=None, details=None):
     payload = {'error': message}
     if code:
         payload['code'] = code
+    if details:
+        payload['details'] = details
     return {
         'content': [
             {'type': 'text', 'text': message},
@@ -104,7 +108,10 @@ def handle_rpc(runtime, message, cancel=None):
             data, summary = call_tool(runtime, name, arguments, cancel=cancel)
             return _rpc_result(message_id, _ok(data, summary))
         except ToolError as exc:
-            return _rpc_result(message_id, _error_result(str(exc), exc.code))
+            return _rpc_result(
+                message_id,
+                _error_result(str(exc), exc.code, details=exc.details),
+            )
         except Exception as exc:
             LOGGER.exception('Tool %s failed', name)
             return _rpc_result(
@@ -242,7 +249,10 @@ class StdioServer(object):
                 return
             response = handle_rpc(runtime, message, cancel=token)
         except ToolError as exc:
-            response = _rpc_result(message.get('id'), _error_result(str(exc), exc.code))
+            response = _rpc_result(
+                message.get('id'),
+                _error_result(str(exc), exc.code, details=exc.details),
+            )
         except BaseException as exc:  # pylint: disable=broad-except
             LOGGER.exception('Request %s failed', key)
             response = _rpc_result(
